@@ -6,6 +6,7 @@ export * from './party-event-types';
 export * from './identity-provisioning-event-types';
 export * from './conflict-types';
 export * from './conduct-standing-types';
+export * from './break-glass-types';
 export * from './manufacturing-types';
 export * from './manufacturing-event-types';
 export {
