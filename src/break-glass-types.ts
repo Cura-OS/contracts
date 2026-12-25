@@ -8,6 +8,8 @@
  */
 
 export const BREAK_GLASS_REQUESTED_EVENT = 'curaos.security.break-glass.requested.v1';
+export const BREAK_GLASS_REQUEST_VIEWED_EVENT =
+  'curaos.security.break-glass.request-viewed.v1';
 export const BREAK_GLASS_APPROVAL_RECORDED_EVENT =
   'curaos.security.break-glass.approval-recorded.v1';
 export const BREAK_GLASS_REJECTED_EVENT = 'curaos.security.break-glass.rejected.v1';
@@ -45,36 +47,12 @@ export const BREAK_GLASS_MIN_APPROVERS = 2;
 export const BREAK_GLASS_WINDOW_TOLERANCE_MS = 5_000;
 
 /**
- * Clinical / patient-owned resource types that MUST always be bound to a
- * specific patient or record identifier (`<type>/<id>` or `<type>:<id>`).
- * A bare type such as `Encounter` or `Patient` is refused so emergency access
- * can never widen silently to all patients in the clinic.
+ * Explicit allowlist of non-entity resources that do NOT require a concrete
+ * `<type>/<id>` or `<type>:<id>` qualifier. Kept intentionally empty by default
+ * (fail-closed): EVERY resource must bind to a specific patient or record id
+ * unless a non-patient operational resource is explicitly justified here.
  */
-export const BREAK_GLASS_PATIENT_SCOPED_RESOURCES: ReadonlySet<string> = new Set([
-  'patient',
-  'encounter',
-  'observation',
-  'diagnosticreport',
-  'documentreference',
-  'servicerequest',
-  'medicationrequest',
-  'medicationadministration',
-  'medicationdispense',
-  'condition',
-  'allergyintolerance',
-  'consent',
-  'careplan',
-  'procedure',
-  'immunization',
-  'imagingstudy',
-  'claim',
-  'explanationofbenefit',
-  'healthstack.patient-chart',
-  'healthstack-lab',
-  'healthstack-imaging',
-  'clinical-doc',
-  'orders',
-]);
+export const BREAK_GLASS_UNSCOPED_RESOURCE_ALLOWLIST: ReadonlyMap<string, string> = new Map();
 
 export interface BreakGlassScopeEntry {
   readonly resource: string;
@@ -226,35 +204,36 @@ function parseIsoDatetime(value: unknown, field: string): string {
 }
 
 /**
- * Rejects bare clinical resource types (e.g. `Encounter`, `Patient`,
- * `healthstack.patient-chart`) that omit an explicit patient or record id.
+ * Fail-closed resource scoping: EVERY resource MUST include a concrete entity
+ * or patient identifier (`<type>/<id>` or `<type>:<id>`) unless explicitly
+ * listed in `BREAK_GLASS_UNSCOPED_RESOURCE_ALLOWLIST` with a documented reason.
  */
 export function assertBreakGlassResourceScoped(resource: string): void {
-  const sepIndex = (() => {
-    const slash = resource.indexOf('/');
-    const colon = resource.indexOf(':');
-    if (slash === -1) return colon;
-    if (colon === -1) return slash;
-    return Math.min(slash, colon);
-  })();
-  const base = (sepIndex === -1 ? resource : resource.slice(0, sepIndex)).toLowerCase();
-  if (!BREAK_GLASS_PATIENT_SCOPED_RESOURCES.has(base)) {
+  const normalizedLower = resource.toLowerCase();
+  if (BREAK_GLASS_UNSCOPED_RESOURCE_ALLOWLIST.has(normalizedLower)) {
     return;
   }
-  if (sepIndex === -1) {
+  const slash = resource.indexOf('/');
+  const colon = resource.indexOf(':');
+  const sepIndex =
+    slash === -1 ? colon : colon === -1 ? slash : Math.min(slash, colon);
+  if (sepIndex <= 0) {
     throw new Error(
-      `clinical resource "${resource}" must include a specific patient or record id (e.g. ${resource}/<id>)`,
+      `resource "${resource}" must include a specific patient or record id (e.g. ${resource}/<id>)`,
     );
   }
+  const base = resource.slice(0, sepIndex).trim();
   const qualifier = resource.slice(sepIndex + 1).trim();
   if (
+    base.length === 0 ||
+    /\s/.test(base) ||
     qualifier.length === 0 ||
     /\s/.test(qualifier) ||
     qualifier.includes('*') ||
     qualifier.toLowerCase() === 'all'
   ) {
     throw new Error(
-      `clinical resource "${resource}" must specify a concrete patient or record id`,
+      `resource "${resource}" must specify a concrete patient or record id`,
     );
   }
 }

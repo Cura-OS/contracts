@@ -65,12 +65,21 @@ describe('break-glass shared contract', () => {
       }),
     ).toThrow(/wildcard scopes are not allowed/);
 
-    expect(() =>
-      parseBreakGlassElevationRequestedEvent({
-        ...validElevationEvent(),
-        resource_scope: [{ resource: 'Encounter', actions: ['read'] }],
-      }),
-    ).toThrow(/specific patient or record id/);
+    for (const unscoped of [
+      'Encounter',
+      'healthstack-meds',
+      'healthstack-problems',
+      'clinical-docs',
+      'Composition',
+      'lab-results',
+    ]) {
+      expect(() =>
+        parseBreakGlassElevationRequestedEvent({
+          ...validElevationEvent(),
+          resource_scope: [{ resource: unscoped, actions: ['read'] }],
+        }),
+      ).toThrow(/specific patient or record id/);
+    }
 
     expect(() =>
       parseBreakGlassElevationRequestedEvent({
