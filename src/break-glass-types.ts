@@ -100,7 +100,6 @@ export const BREAK_GLASS_SCOPE_ACTIONS = [
   'order',
   'dispense',
   'administer',
-  'export',
 ] as const;
 export type BreakGlassScopeAction = (typeof BREAK_GLASS_SCOPE_ACTIONS)[number];
 
