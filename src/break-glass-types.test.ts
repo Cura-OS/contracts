@@ -316,4 +316,13 @@ describe('break-glass shared contract (ADR-0328 point 12)', () => {
     });
     expect(claimed.token_type).toBe(BREAK_GLASS_TOKEN_TYPE);
   });
+
+  test('refuses export action in break-glass resource scopes', () => {
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validLeaderQuorumEvent(),
+        resource_scope: [{ resource: 'patient:pat-1', actions: ['export'] }],
+      }),
+    ).toThrow(/must be a fixed action code/);
+  });
 });
