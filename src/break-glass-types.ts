@@ -3,8 +3,8 @@
  * workflow-core-service (producer) and identity-service (consumer/issuer).
  *
  * Single source of truth for event names, HTTP paths, command-token header,
- * strict non-wildcard scope entries, and exact event/response shapes so both
- * services always agree on every field and timestamp.
+ * strict non-wildcard entity-scoped clinical entries, approval/window bounds,
+ * and exact dispatch vs requester-claim response shapes.
  */
 
 export const BREAK_GLASS_REQUESTED_EVENT = 'curaos.security.break-glass.requested.v1';
@@ -13,10 +13,17 @@ export const BREAK_GLASS_APPROVAL_RECORDED_EVENT =
 export const BREAK_GLASS_REJECTED_EVENT = 'curaos.security.break-glass.rejected.v1';
 export const BREAK_GLASS_ELEVATION_REQUESTED_EVENT =
   'curaos.security.break-glass.elevation-requested.v1';
+export const BREAK_GLASS_ELEVATION_GRANTED_EVENT =
+  'curaos.security.break-glass.elevation-granted.v1';
 export const BREAK_GLASS_ELEVATION_FAILED_EVENT =
   'curaos.security.break-glass.elevation-failed.v1';
 export const BREAK_GLASS_GRANTED_EVENT = 'curaos.security.break-glass.granted.v1';
+export const BREAK_GLASS_REISSUED_EVENT = 'curaos.security.break-glass.reissued.v1';
 export const BREAK_GLASS_EXPIRED_EVENT = 'curaos.security.break-glass.expired.v1';
+export const BREAK_GLASS_EXPIRATION_SYNC_FAILED_EVENT =
+  'curaos.security.break-glass.expiration-sync-failed.v1';
+export const BREAK_GLASS_EXPIRATION_SYNCED_EVENT =
+  'curaos.security.break-glass.expiration-synced.v1';
 export const BREAK_GLASS_USED_EVENT = 'curaos.security.break-glass.used.v1';
 export const BREAK_GLASS_FAILED_EVENT = 'curaos.security.break-glass.failed.v1';
 export const BREAK_GLASS_REVIEW_QUEUED_EVENT = 'curaos.security.break-glass.review-queued.v1';
@@ -26,12 +33,48 @@ export const BREAK_GLASS_TOKEN_TYPE = 'CuraOS-BreakGlass';
 export const BREAK_GLASS_WORKFLOW_COMMAND_TOKEN_HEADER = 'x-curaos-workflow-command-token';
 export const BREAK_GLASS_ELEVATION_PATH = '/break-glass/workflow/elevations';
 export const BREAK_GLASS_EXPIRED_PATH = '/break-glass/workflow/expired';
+export const BREAK_GLASS_CLAIM_PATH_PREFIX = '/break-glass/grants';
 export const BREAK_GLASS_USE_PATH = '/break-glass/use';
+export const BREAK_GLASS_TOKEN_EXCHANGE_PATH = '/break-glass/token-exchange';
 
 export const BREAK_GLASS_MAX_SCOPE_ENTRIES = 32;
 export const BREAK_GLASS_MAX_ACTIONS_PER_SCOPE = 16;
 export const BREAK_GLASS_MAX_DURATION_SECONDS = 86_400;
 export const BREAK_GLASS_MAX_APPROVERS = 16;
+export const BREAK_GLASS_MIN_APPROVERS = 2;
+export const BREAK_GLASS_WINDOW_TOLERANCE_MS = 5_000;
+
+/**
+ * Clinical / patient-owned resource types that MUST always be bound to a
+ * specific patient or record identifier (`<type>/<id>` or `<type>:<id>`).
+ * A bare type such as `Encounter` or `Patient` is refused so emergency access
+ * can never widen silently to all patients in the clinic.
+ */
+export const BREAK_GLASS_PATIENT_SCOPED_RESOURCES: ReadonlySet<string> = new Set([
+  'patient',
+  'encounter',
+  'observation',
+  'diagnosticreport',
+  'documentreference',
+  'servicerequest',
+  'medicationrequest',
+  'medicationadministration',
+  'medicationdispense',
+  'condition',
+  'allergyintolerance',
+  'consent',
+  'careplan',
+  'procedure',
+  'immunization',
+  'imagingstudy',
+  'claim',
+  'explanationofbenefit',
+  'healthstack.patient-chart',
+  'healthstack-lab',
+  'healthstack-imaging',
+  'clinical-doc',
+  'orders',
+]);
 
 export interface BreakGlassScopeEntry {
   readonly resource: string;
@@ -73,12 +116,31 @@ export interface BreakGlassExpiredEvent {
   readonly lifecycle_state: 'expired';
 }
 
-export interface BreakGlassGrantResponse {
+/**
+ * Response returned by identity-service to workflow-core-service when an
+ * approved elevation is registered. Intentionally carries NO raw break-glass
+ * token so neither workflow-core nor approvers ever see the requester's token.
+ */
+export interface BreakGlassGrantDispatchResponse {
+  readonly request_id: string;
+  readonly tenant_id: string;
+  readonly requester_id: string;
+  readonly status: 'granted';
+  readonly expires_in: number;
+  readonly reissued: boolean;
+}
+
+/**
+ * Response returned directly to the authenticated requester by
+ * POST /break-glass/grants/:requestId/claim.
+ */
+export interface BreakGlassClaimResponse {
   readonly token: string;
   readonly token_type: typeof BREAK_GLASS_TOKEN_TYPE;
   readonly expires_in: number;
   readonly request_id: string;
   readonly tenant_id: string;
+  readonly reissued: boolean;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -104,12 +166,22 @@ const ELEVATION_REQUESTED_KEYS = new Set([
 
 const EXPIRED_KEYS = new Set([...ELEVATION_REQUESTED_KEYS, 'expired_at']);
 
-const GRANT_RESPONSE_KEYS = new Set([
+const GRANT_DISPATCH_RESPONSE_KEYS = new Set([
+  'request_id',
+  'tenant_id',
+  'requester_id',
+  'status',
+  'expires_in',
+  'reissued',
+]);
+
+const CLAIM_RESPONSE_KEYS = new Set([
   'token',
   'token_type',
   'expires_in',
   'request_id',
   'tenant_id',
+  'reissued',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,9 +226,43 @@ function parseIsoDatetime(value: unknown, field: string): string {
 }
 
 /**
+ * Rejects bare clinical resource types (e.g. `Encounter`, `Patient`,
+ * `healthstack.patient-chart`) that omit an explicit patient or record id.
+ */
+export function assertBreakGlassResourceScoped(resource: string): void {
+  const sepIndex = (() => {
+    const slash = resource.indexOf('/');
+    const colon = resource.indexOf(':');
+    if (slash === -1) return colon;
+    if (colon === -1) return slash;
+    return Math.min(slash, colon);
+  })();
+  const base = (sepIndex === -1 ? resource : resource.slice(0, sepIndex)).toLowerCase();
+  if (!BREAK_GLASS_PATIENT_SCOPED_RESOURCES.has(base)) {
+    return;
+  }
+  if (sepIndex === -1) {
+    throw new Error(
+      `clinical resource "${resource}" must include a specific patient or record id (e.g. ${resource}/<id>)`,
+    );
+  }
+  const qualifier = resource.slice(sepIndex + 1).trim();
+  if (
+    qualifier.length === 0 ||
+    /\s/.test(qualifier) ||
+    qualifier.includes('*') ||
+    qualifier.toLowerCase() === 'all'
+  ) {
+    throw new Error(
+      `clinical resource "${resource}" must specify a concrete patient or record id`,
+    );
+  }
+}
+
+/**
  * Validate and normalize break-glass scope entries.
- * Wildcards (`*`) are refused unless `allowLegacyWildcard` is explicitly true
- * (used only when revoking/expiring pre-existing legacy grants).
+ * Wildcards (`*`) and unscoped clinical resources are refused unless
+ * `allowLegacyWildcard` is explicitly true (revoking pre-existing legacy grants).
  */
 export function normalizeBreakGlassScopeEntries(
   raw: unknown,
@@ -167,7 +273,7 @@ export function normalizeBreakGlassScopeEntries(
       `resource_scope must be an array of 1..${BREAK_GLASS_MAX_SCOPE_ENTRIES} scope entries`,
     );
   }
-  const allowWildcard = options.allowLegacyWildcard === true;
+  const allowLegacy = options.allowLegacyWildcard === true;
   const out: BreakGlassScopeEntry[] = [];
   for (const entry of raw) {
     if (!isRecord(entry)) {
@@ -175,8 +281,11 @@ export function normalizeBreakGlassScopeEntries(
     }
     assertAllowedKeys(entry, new Set(['resource', 'actions']), 'resource_scope entry');
     const resource = parseSafeText(entry.resource, 'resource_scope.resource', 96);
-    if (!allowWildcard && resource.includes('*')) {
-      throw new Error('wildcard scopes are not allowed');
+    if (!allowLegacy) {
+      if (resource.includes('*')) {
+        throw new Error('wildcard scopes are not allowed');
+      }
+      assertBreakGlassResourceScoped(resource);
     }
     if (
       !Array.isArray(entry.actions) ||
@@ -190,7 +299,7 @@ export function normalizeBreakGlassScopeEntries(
     const actions: string[] = [];
     for (const action of entry.actions) {
       const normalized = parseSafeText(action, 'resource_scope.actions[]', 64);
-      if (!allowWildcard && normalized.includes('*')) {
+      if (!allowLegacy && normalized.includes('*')) {
         throw new Error('wildcard scopes are not allowed');
       }
       actions.push(normalized);
@@ -237,18 +346,28 @@ function parseBaseFields(
       ? undefined
       : parseIsoDatetime(raw.approval_expires_at, 'approval_expires_at');
 
+  const requesterId = parseUuid(raw.requester_id, 'requester_id');
+  const elevationStartsAt = parseIsoDatetime(raw.elevation_starts_at, 'elevation_starts_at');
+  const elevationExpiresAt = parseIsoDatetime(raw.elevation_expires_at, 'elevation_expires_at');
+
+  const startsMs = Date.parse(elevationStartsAt);
+  const expiresMs = Date.parse(elevationExpiresAt);
+  if (expiresMs <= startsMs) {
+    throw new Error('elevation_expires_at must be strictly after elevation_starts_at');
+  }
+
   return {
     request_id: parseUuid(raw.request_id, 'request_id'),
     tenant_id: parseUuid(raw.tenant_id, 'tenant_id'),
-    requester_id: parseUuid(raw.requester_id, 'requester_id'),
+    requester_id: requesterId,
     reason: parseSafeText(raw.reason, 'reason'),
     emergency_category: parseSafeText(raw.emergency_category, 'emergency_category'),
     resource_scope: normalizeBreakGlassScopeEntries(raw.resource_scope, { allowLegacyWildcard }),
     requested_duration_seconds: duration,
     approver_ids: approverIds,
     ...(approvalExpiresAt !== undefined ? { approval_expires_at: approvalExpiresAt } : {}),
-    elevation_starts_at: parseIsoDatetime(raw.elevation_starts_at, 'elevation_starts_at'),
-    elevation_expires_at: parseIsoDatetime(raw.elevation_expires_at, 'elevation_expires_at'),
+    elevation_starts_at: elevationStartsAt,
+    elevation_expires_at: elevationExpiresAt,
     correlation_id: parseSafeText(raw.correlation_id, 'correlation_id'),
   };
 }
@@ -269,6 +388,25 @@ export function parseBreakGlassElevationRequestedEvent(
   if (obj.lifecycle_state !== 'elevation_requested') {
     throw new Error('lifecycle_state must be elevation_requested');
   }
+
+  const distinctApprovers = new Set(base.approver_ids);
+  if (distinctApprovers.size < BREAK_GLASS_MIN_APPROVERS) {
+    throw new Error(
+      `approver_ids must contain at least ${BREAK_GLASS_MIN_APPROVERS} distinct approvers`,
+    );
+  }
+  if (distinctApprovers.has(base.requester_id)) {
+    throw new Error('requester_id cannot be an approver');
+  }
+
+  const windowMs = Date.parse(base.elevation_expires_at) - Date.parse(base.elevation_starts_at);
+  const maxWindowMs = base.requested_duration_seconds * 1_000 + BREAK_GLASS_WINDOW_TOLERANCE_MS;
+  if (windowMs > maxWindowMs) {
+    throw new Error(
+      'elevation window (elevation_expires_at - elevation_starts_at) exceeds requested_duration_seconds',
+    );
+  }
+
   return {
     type: BREAK_GLASS_ELEVATION_REQUESTED_EVENT,
     lifecycle_state: 'elevation_requested',
@@ -295,11 +433,37 @@ export function parseBreakGlassExpiredEvent(raw: unknown): BreakGlassExpiredEven
   };
 }
 
-export function parseBreakGlassGrantResponse(raw: unknown): BreakGlassGrantResponse {
+export function parseBreakGlassGrantDispatchResponse(
+  raw: unknown,
+): BreakGlassGrantDispatchResponse {
   if (!isRecord(raw)) {
-    throw new Error('BreakGlassGrantResponse must be an object');
+    throw new Error('BreakGlassGrantDispatchResponse must be an object');
   }
-  assertAllowedKeys(raw, GRANT_RESPONSE_KEYS, 'BreakGlassGrantResponse');
+  assertAllowedKeys(raw, GRANT_DISPATCH_RESPONSE_KEYS, 'BreakGlassGrantDispatchResponse');
+  if (raw.status !== 'granted') {
+    throw new Error('status must be granted');
+  }
+  if (typeof raw.expires_in !== 'number' || !Number.isInteger(raw.expires_in) || raw.expires_in < 0) {
+    throw new Error('expires_in must be a non-negative integer');
+  }
+  if (typeof raw.reissued !== 'boolean') {
+    throw new Error('reissued must be a boolean');
+  }
+  return {
+    request_id: parseUuid(raw.request_id, 'request_id'),
+    tenant_id: parseUuid(raw.tenant_id, 'tenant_id'),
+    requester_id: parseUuid(raw.requester_id, 'requester_id'),
+    status: 'granted',
+    expires_in: raw.expires_in,
+    reissued: raw.reissued,
+  };
+}
+
+export function parseBreakGlassClaimResponse(raw: unknown): BreakGlassClaimResponse {
+  if (!isRecord(raw)) {
+    throw new Error('BreakGlassClaimResponse must be an object');
+  }
+  assertAllowedKeys(raw, CLAIM_RESPONSE_KEYS, 'BreakGlassClaimResponse');
   const token = parseSafeText(raw.token, 'token', 256);
   if (token.length < 8) {
     throw new Error('token must be at least 8 characters');
@@ -310,11 +474,15 @@ export function parseBreakGlassGrantResponse(raw: unknown): BreakGlassGrantRespo
   if (typeof raw.expires_in !== 'number' || !Number.isInteger(raw.expires_in) || raw.expires_in < 0) {
     throw new Error('expires_in must be a non-negative integer');
   }
+  if (typeof raw.reissued !== 'boolean') {
+    throw new Error('reissued must be a boolean');
+  }
   return {
     token,
     token_type: BREAK_GLASS_TOKEN_TYPE,
     expires_in: raw.expires_in,
     request_id: parseUuid(raw.request_id, 'request_id'),
     tenant_id: parseUuid(raw.tenant_id, 'tenant_id'),
+    reissued: raw.reissued,
   };
 }

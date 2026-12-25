@@ -4,9 +4,10 @@ import {
   BREAK_GLASS_EXPIRED_EVENT,
   BREAK_GLASS_TOKEN_TYPE,
   normalizeBreakGlassScopeEntries,
+  parseBreakGlassClaimResponse,
   parseBreakGlassElevationRequestedEvent,
   parseBreakGlassExpiredEvent,
-  parseBreakGlassGrantResponse,
+  parseBreakGlassGrantDispatchResponse,
 } from './break-glass-types';
 
 const TENANT = '11111111-1111-4111-8111-111111111111';
@@ -42,7 +43,7 @@ describe('break-glass shared contract', () => {
     expect(parsed.resource_scope).toEqual([{ resource: 'patient:pat-42', actions: ['read'] }]);
   });
 
-  test('refuses string resource_scope, wildcard scopes, and unknown extra keys', () => {
+  test('refuses string resource_scope, wildcard scopes, unscoped clinical resources, and unknown extra keys', () => {
     expect(() =>
       parseBreakGlassElevationRequestedEvent({
         ...validElevationEvent(),
@@ -67,9 +68,56 @@ describe('break-glass shared contract', () => {
     expect(() =>
       parseBreakGlassElevationRequestedEvent({
         ...validElevationEvent(),
+        resource_scope: [{ resource: 'Encounter', actions: ['read'] }],
+      }),
+    ).toThrow(/specific patient or record id/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
+        resource_scope: [{ resource: 'Patient/all', actions: ['read'] }],
+      }),
+    ).toThrow(/concrete patient or record id/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
         unexpected_field: true,
       }),
     ).toThrow(/unrecognized key/);
+  });
+
+  test('enforces window bounds and two-person independence in shared parser', () => {
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
+        requested_duration_seconds: 60,
+        elevation_starts_at: '2026-12-25T10:05:00.000Z',
+        elevation_expires_at: '2036-12-25T10:05:00.000Z',
+      }),
+    ).toThrow(/exceeds requested_duration_seconds/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
+        elevation_starts_at: '2026-12-25T10:20:00.000Z',
+        elevation_expires_at: '2026-12-25T10:05:00.000Z',
+      }),
+    ).toThrow(/strictly after elevation_starts_at/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
+        approver_ids: [REQUESTER],
+      }),
+    ).toThrow(/at least 2 distinct approvers/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validElevationEvent(),
+        approver_ids: [REQUESTER, APPROVER_1],
+      }),
+    ).toThrow(/requester_id cannot be an approver/);
   });
 
   test('parses expired event with expired_at and permits revoking legacy wildcard grants', () => {
@@ -84,18 +132,42 @@ describe('break-glass shared contract', () => {
     expect(parsed.expired_at).toBe('2026-12-25T10:20:00.000Z');
   });
 
-  test('normalizes valid non-wildcard scope entries and parses grant response', () => {
+  test('parses token-less dispatch response and requester claim response separately', () => {
     expect(
-      normalizeBreakGlassScopeEntries([{ resource: ' patient:pat-1 ', actions: [' read '] }]),
-    ).toEqual([{ resource: 'patient:pat-1', actions: ['read'] }]);
+      normalizeBreakGlassScopeEntries([{ resource: ' Encounter/enc-99 ', actions: [' read '] }]),
+    ).toEqual([{ resource: 'Encounter/enc-99', actions: ['read'] }]);
 
-    const grant = parseBreakGlassGrantResponse({
+    const dispatched = parseBreakGlassGrantDispatchResponse({
+      request_id: REQUEST,
+      tenant_id: TENANT,
+      requester_id: REQUESTER,
+      status: 'granted',
+      expires_in: 900,
+      reissued: false,
+    });
+    expect(dispatched.status).toBe('granted');
+
+    // Dispatch response MUST refuse carrying a raw token
+    expect(() =>
+      parseBreakGlassGrantDispatchResponse({
+        request_id: REQUEST,
+        tenant_id: TENANT,
+        requester_id: REQUESTER,
+        status: 'granted',
+        expires_in: 900,
+        reissued: false,
+        token: 'leak',
+      }),
+    ).toThrow(/unrecognized key/);
+
+    const claimed = parseBreakGlassClaimResponse({
       token: 'bg-token-12345678',
       token_type: BREAK_GLASS_TOKEN_TYPE,
       expires_in: 900,
       request_id: REQUEST,
       tenant_id: TENANT,
+      reissued: false,
     });
-    expect(grant.token_type).toBe(BREAK_GLASS_TOKEN_TYPE);
+    expect(claimed.token_type).toBe(BREAK_GLASS_TOKEN_TYPE);
   });
 });
