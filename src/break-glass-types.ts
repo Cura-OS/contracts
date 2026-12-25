@@ -3,7 +3,9 @@
  * workflow-core-service (producer) and identity-service (consumer/issuer).
  *
  * Single source of truth for event names, HTTP paths, command-token header,
- * strict non-wildcard entity-scoped clinical entries, approval/window bounds,
+ * strict non-wildcard entity-scoped clinical entries, fixed reason/rejection
+ * codes, opaque overlay references (no free-text PHI in workflow events),
+ * ADR-0328 point 12 leader-or-timeout quorum proof, approval/window bounds,
  * and exact dispatch vs requester-claim response shapes.
  */
 
@@ -12,6 +14,8 @@ export const BREAK_GLASS_REQUEST_VIEWED_EVENT =
   'curaos.security.break-glass.request-viewed.v1';
 export const BREAK_GLASS_APPROVAL_RECORDED_EVENT =
   'curaos.security.break-glass.approval-recorded.v1';
+export const BREAK_GLASS_CLINICIAN_OBJECTION_RECORDED_EVENT =
+  'curaos.security.break-glass.clinician-objection-recorded.v1';
 export const BREAK_GLASS_REJECTED_EVENT = 'curaos.security.break-glass.rejected.v1';
 export const BREAK_GLASS_ELEVATION_REQUESTED_EVENT =
   'curaos.security.break-glass.elevation-requested.v1';
@@ -30,6 +34,7 @@ export const BREAK_GLASS_USED_EVENT = 'curaos.security.break-glass.used.v1';
 export const BREAK_GLASS_FAILED_EVENT = 'curaos.security.break-glass.failed.v1';
 export const BREAK_GLASS_REVIEW_QUEUED_EVENT = 'curaos.security.break-glass.review-queued.v1';
 export const BREAK_GLASS_REVIEW_COMPLETED_EVENT = 'curaos.security.break-glass.review-completed.v1';
+export const BREAK_GLASS_REVIEW_OVERDUE_EVENT = 'curaos.security.break-glass.review-overdue.v1';
 
 export const BREAK_GLASS_TOKEN_TYPE = 'CuraOS-BreakGlass';
 export const BREAK_GLASS_WORKFLOW_COMMAND_TOKEN_HEADER = 'x-curaos-workflow-command-token';
@@ -45,6 +50,98 @@ export const BREAK_GLASS_MAX_DURATION_SECONDS = 86_400;
 export const BREAK_GLASS_MAX_APPROVERS = 16;
 export const BREAK_GLASS_MIN_APPROVERS = 2;
 export const BREAK_GLASS_WINDOW_TOLERANCE_MS = 5_000;
+export const BREAK_GLASS_DEFAULT_LEADER_WAIT_SECONDS = 300;
+export const BREAK_GLASS_MAX_LEADER_WAIT_SECONDS = 3_600;
+
+export const BREAK_GLASS_PARTICIPANT_ROLES = [
+  'clinician',
+  'tenant-admin',
+  'break-glass-admin',
+] as const;
+export type BreakGlassParticipantRole = (typeof BREAK_GLASS_PARTICIPANT_ROLES)[number];
+
+export const DEFAULT_BREAK_GLASS_LEADER_ROLES: readonly BreakGlassParticipantRole[] = [
+  'break-glass-admin',
+  'tenant-admin',
+];
+
+export const BREAK_GLASS_APPROVAL_BASES = [
+  'leader_quorum',
+  'leader_timeout_clinician_quorum',
+] as const;
+export type BreakGlassApprovalBasis = (typeof BREAK_GLASS_APPROVAL_BASES)[number];
+
+/** Fixed reason codes stored in the event log; free-text clinical notes live in the overlay. */
+export const BREAK_GLASS_REASON_CODES = [
+  'life_threatening_emergency',
+  'unconscious_patient',
+  'imminent_harm',
+  'acute_clinical_deterioration',
+  'trauma_resuscitation',
+  'medication_safety_check',
+  'break_glass_clinical_override',
+] as const;
+export type BreakGlassReasonCode = (typeof BREAK_GLASS_REASON_CODES)[number];
+
+export const BREAK_GLASS_EMERGENCY_CATEGORIES = [
+  'patient_safety',
+  'clinical_emergency',
+  'trauma',
+  'medication_safety',
+  'critical_care',
+] as const;
+export type BreakGlassEmergencyCategory = (typeof BREAK_GLASS_EMERGENCY_CATEGORIES)[number];
+
+export const BREAK_GLASS_JUSTIFICATION_CODES = [
+  'verified_clinical_emergency',
+  'verified_patient_safety_need',
+  'verified_on_call_escalation',
+  'verified_leader_override',
+] as const;
+export type BreakGlassJustificationCode = (typeof BREAK_GLASS_JUSTIFICATION_CODES)[number];
+
+export const BREAK_GLASS_REJECTION_CODES = [
+  'not_an_emergency',
+  'less_intrusive_option_available',
+  'scope_too_broad',
+  'invalid_patient_context',
+  'duplicate_request',
+  'policy_non_compliant',
+] as const;
+export type BreakGlassRejectionCode = (typeof BREAK_GLASS_REJECTION_CODES)[number];
+
+export const BREAK_GLASS_REVIEW_REASON_CODES = [
+  'automatic_expiry',
+  'manual_early_end',
+  'leader_revocation',
+] as const;
+export type BreakGlassReviewReasonCode = (typeof BREAK_GLASS_REVIEW_REASON_CODES)[number];
+
+const REASON_CODE_SET: ReadonlySet<string> = new Set(BREAK_GLASS_REASON_CODES);
+const PARTICIPANT_ROLE_SET: ReadonlySet<string> = new Set(BREAK_GLASS_PARTICIPANT_ROLES);
+const DEFAULT_LEADER_ROLE_SET: ReadonlySet<string> = new Set(DEFAULT_BREAK_GLASS_LEADER_ROLES);
+const APPROVAL_BASIS_SET: ReadonlySet<string> = new Set(BREAK_GLASS_APPROVAL_BASES);
+const REVIEW_REASON_CODE_SET: ReadonlySet<string> = new Set(BREAK_GLASS_REVIEW_REASON_CODES);
+
+/**
+ * Opaque overlay reference pattern (`<namespace>:<id>` with no whitespace or
+ * free-text prose). Free-text clinical reason or patient details live in the
+ * encrypted overlay, never in workflow-core's event log.
+ */
+const OPAQUE_REF_RE = /^[a-z][a-z0-9_.-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isBreakGlassOpaqueRef(value: string): boolean {
+  return OPAQUE_REF_RE.test(value);
+}
+
+export function assertBreakGlassOpaqueRef(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !OPAQUE_REF_RE.test(value)) {
+    throw new Error(
+      `${field} must be an opaque reference (<namespace>:<id> without free text or spaces)`,
+    );
+  }
+  return value;
+}
 
 /**
  * Explicit allowlist of non-entity resources that do NOT require a concrete
@@ -59,15 +156,27 @@ export interface BreakGlassScopeEntry {
   readonly actions: readonly string[];
 }
 
+export interface BreakGlassApprovalProof {
+  readonly approver_id: string;
+  readonly role: BreakGlassParticipantRole;
+  readonly is_leader: boolean;
+  readonly approved_at: string;
+}
+
 export interface BreakGlassElevationRequestedEvent {
   readonly type: typeof BREAK_GLASS_ELEVATION_REQUESTED_EVENT;
   readonly request_id: string;
   readonly tenant_id: string;
   readonly requester_id: string;
-  readonly reason: string;
+  readonly reason: BreakGlassReasonCode;
+  readonly reason_ref: string;
   readonly emergency_category: string;
   readonly resource_scope: readonly BreakGlassScopeEntry[];
   readonly requested_duration_seconds: number;
+  readonly requested_at: string;
+  readonly leader_wait_seconds: number;
+  readonly approval_basis: BreakGlassApprovalBasis;
+  readonly approvals: readonly BreakGlassApprovalProof[];
   readonly approver_ids: readonly string[];
   readonly approval_expires_at?: string;
   readonly elevation_starts_at: string;
@@ -82,6 +191,7 @@ export interface BreakGlassExpiredEvent {
   readonly tenant_id: string;
   readonly requester_id: string;
   readonly reason: string;
+  readonly reason_ref?: string;
   readonly emergency_category: string;
   readonly resource_scope: readonly BreakGlassScopeEntry[];
   readonly requested_duration_seconds: number;
@@ -90,6 +200,8 @@ export interface BreakGlassExpiredEvent {
   readonly elevation_starts_at: string;
   readonly elevation_expires_at: string;
   readonly expired_at?: string;
+  readonly revoked_by_leader_id?: string;
+  readonly revocation_reason_code?: BreakGlassReviewReasonCode;
   readonly correlation_id: string;
   readonly lifecycle_state: 'expired';
 }
@@ -131,9 +243,14 @@ const ELEVATION_REQUESTED_KEYS = new Set([
   'tenant_id',
   'requester_id',
   'reason',
+  'reason_ref',
   'emergency_category',
   'resource_scope',
   'requested_duration_seconds',
+  'requested_at',
+  'leader_wait_seconds',
+  'approval_basis',
+  'approvals',
   'approver_ids',
   'approval_expires_at',
   'elevation_starts_at',
@@ -142,7 +259,14 @@ const ELEVATION_REQUESTED_KEYS = new Set([
   'lifecycle_state',
 ]);
 
-const EXPIRED_KEYS = new Set([...ELEVATION_REQUESTED_KEYS, 'expired_at']);
+const EXPIRED_KEYS = new Set([
+  ...ELEVATION_REQUESTED_KEYS,
+  'expired_at',
+  'revoked_by_leader_id',
+  'revocation_reason_code',
+]);
+
+const APPROVAL_PROOF_KEYS = new Set(['approver_id', 'role', 'is_leader', 'approved_at']);
 
 const GRANT_DISPATCH_RESPONSE_KEYS = new Set([
   'request_id',
@@ -288,6 +412,52 @@ export function normalizeBreakGlassScopeEntries(
   return out;
 }
 
+function parseApprovals(
+  raw: unknown,
+  leaderRoles: ReadonlySet<string>,
+): readonly BreakGlassApprovalProof[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length < BREAK_GLASS_MIN_APPROVERS ||
+    raw.length > BREAK_GLASS_MAX_APPROVERS
+  ) {
+    throw new Error(
+      `approvals must contain ${BREAK_GLASS_MIN_APPROVERS}..${BREAK_GLASS_MAX_APPROVERS} entries`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: BreakGlassApprovalProof[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) {
+      throw new Error('approvals entry must be an object');
+    }
+    assertAllowedKeys(entry, APPROVAL_PROOF_KEYS, 'approvals entry');
+    const approverId = parseUuid(entry.approver_id, 'approvals[].approver_id');
+    if (seen.has(approverId)) {
+      throw new Error('approvals must contain distinct approver_ids');
+    }
+    seen.add(approverId);
+    if (typeof entry.role !== 'string' || !PARTICIPANT_ROLE_SET.has(entry.role)) {
+      throw new Error(`approvals[].role "${String(entry.role)}" is not a valid participant role`);
+    }
+    if (typeof entry.is_leader !== 'boolean') {
+      throw new Error('approvals[].is_leader must be a boolean');
+    }
+    const roleIsLeader = leaderRoles.has(entry.role);
+    if (entry.is_leader !== roleIsLeader) {
+      throw new Error('approvals[].is_leader conflicts with approvals[].role');
+    }
+    const approvedAt = parseIsoDatetime(entry.approved_at, 'approvals[].approved_at');
+    out.push({
+      approver_id: approverId,
+      role: entry.role as BreakGlassParticipantRole,
+      is_leader: entry.is_leader,
+      approved_at: approvedAt,
+    });
+  }
+  return out;
+}
+
 function parseBaseFields(
   raw: unknown,
   allowedKeys: ReadonlySet<string>,
@@ -353,6 +523,10 @@ function parseBaseFields(
 
 export function parseBreakGlassElevationRequestedEvent(
   raw: unknown,
+  options: {
+    readonly leaderRoles?: readonly string[];
+    readonly now?: Date;
+  } = {},
 ): BreakGlassElevationRequestedEvent {
   const base = parseBaseFields(
     raw,
@@ -367,6 +541,35 @@ export function parseBreakGlassElevationRequestedEvent(
   if (obj.lifecycle_state !== 'elevation_requested') {
     throw new Error('lifecycle_state must be elevation_requested');
   }
+  if (!REASON_CODE_SET.has(base.reason)) {
+    throw new Error(
+      `reason must be a fixed break-glass reason code (no free text): ${BREAK_GLASS_REASON_CODES.join(', ')}`,
+    );
+  }
+  const reasonRef = assertBreakGlassOpaqueRef(obj.reason_ref, 'reason_ref');
+
+  const requestedAt = parseIsoDatetime(obj.requested_at, 'requested_at');
+  const leaderWaitSeconds = obj.leader_wait_seconds;
+  if (
+    typeof leaderWaitSeconds !== 'number' ||
+    !Number.isInteger(leaderWaitSeconds) ||
+    leaderWaitSeconds <= 0 ||
+    leaderWaitSeconds > BREAK_GLASS_MAX_LEADER_WAIT_SECONDS
+  ) {
+    throw new Error(
+      `leader_wait_seconds must be an integer between 1 and ${BREAK_GLASS_MAX_LEADER_WAIT_SECONDS}`,
+    );
+  }
+  if (typeof obj.approval_basis !== 'string' || !APPROVAL_BASIS_SET.has(obj.approval_basis)) {
+    throw new Error(
+      `approval_basis must be one of: ${BREAK_GLASS_APPROVAL_BASES.join(', ')}`,
+    );
+  }
+  const approvalBasis = obj.approval_basis as BreakGlassApprovalBasis;
+  const leaderRoleSet = options.leaderRoles
+    ? new Set(options.leaderRoles)
+    : DEFAULT_LEADER_ROLE_SET;
+  const approvals = parseApprovals(obj.approvals, leaderRoleSet);
 
   const distinctApprovers = new Set(base.approver_ids);
   if (distinctApprovers.size < BREAK_GLASS_MIN_APPROVERS) {
@@ -377,8 +580,46 @@ export function parseBreakGlassElevationRequestedEvent(
   if (distinctApprovers.has(base.requester_id)) {
     throw new Error('requester_id cannot be an approver');
   }
+  const proofIds = new Set(approvals.map((a) => a.approver_id));
+  if (
+    proofIds.size !== distinctApprovers.size ||
+    [...proofIds].some((id) => !distinctApprovers.has(id))
+  ) {
+    throw new Error('approvals[].approver_id must match approver_ids exactly');
+  }
 
-  const windowMs = Date.parse(base.elevation_expires_at) - Date.parse(base.elevation_starts_at);
+  const requestedAtMs = Date.parse(requestedAt);
+  const startsMs = Date.parse(base.elevation_starts_at);
+  const expiresMs = Date.parse(base.elevation_expires_at);
+  if (startsMs < requestedAtMs) {
+    throw new Error('elevation_starts_at cannot precede requested_at');
+  }
+  for (const approval of approvals) {
+    if (Date.parse(approval.approved_at) < requestedAtMs) {
+      throw new Error('approvals[].approved_at cannot precede requested_at');
+    }
+  }
+
+  const hasLeader = approvals.some((a) => a.is_leader && leaderRoleSet.has(a.role));
+  if (approvalBasis === 'leader_quorum') {
+    if (!hasLeader) {
+      throw new Error('leader_quorum requires at least one approver with a leader role');
+    }
+  } else {
+    const leaderTimeoutAtMs = requestedAtMs + leaderWaitSeconds * 1_000;
+    if (startsMs < leaderTimeoutAtMs) {
+      throw new Error(
+        'leader_timeout_clinician_quorum cannot activate before leader_wait_seconds has elapsed since requested_at',
+      );
+    }
+    if (options.now && options.now.getTime() < leaderTimeoutAtMs) {
+      throw new Error(
+        'leader_timeout_clinician_quorum is not yet eligible according to server clock',
+      );
+    }
+  }
+
+  const windowMs = expiresMs - startsMs;
   const maxWindowMs = base.requested_duration_seconds * 1_000 + BREAK_GLASS_WINDOW_TOLERANCE_MS;
   if (windowMs > maxWindowMs) {
     throw new Error(
@@ -390,6 +631,12 @@ export function parseBreakGlassElevationRequestedEvent(
     type: BREAK_GLASS_ELEVATION_REQUESTED_EVENT,
     lifecycle_state: 'elevation_requested',
     ...base,
+    reason: base.reason as BreakGlassReasonCode,
+    reason_ref: reasonRef,
+    requested_at: requestedAt,
+    leader_wait_seconds: leaderWaitSeconds,
+    approval_basis: approvalBasis,
+    approvals,
   };
 }
 
@@ -404,11 +651,34 @@ export function parseBreakGlassExpiredEvent(raw: unknown): BreakGlassExpiredEven
   }
   const expiredAt =
     obj.expired_at === undefined ? undefined : parseIsoDatetime(obj.expired_at, 'expired_at');
+  const reasonRef =
+    obj.reason_ref === undefined
+      ? undefined
+      : assertBreakGlassOpaqueRef(obj.reason_ref, 'reason_ref');
+  const revokedByLeaderId =
+    obj.revoked_by_leader_id === undefined
+      ? undefined
+      : parseUuid(obj.revoked_by_leader_id, 'revoked_by_leader_id');
+  let revocationReasonCode: BreakGlassReviewReasonCode | undefined;
+  if (obj.revocation_reason_code !== undefined) {
+    if (
+      typeof obj.revocation_reason_code !== 'string' ||
+      !REVIEW_REASON_CODE_SET.has(obj.revocation_reason_code)
+    ) {
+      throw new Error(
+        `revocation_reason_code must be one of: ${BREAK_GLASS_REVIEW_REASON_CODES.join(', ')}`,
+      );
+    }
+    revocationReasonCode = obj.revocation_reason_code as BreakGlassReviewReasonCode;
+  }
   return {
     type: BREAK_GLASS_EXPIRED_EVENT,
     lifecycle_state: 'expired',
     ...base,
+    ...(reasonRef !== undefined ? { reason_ref: reasonRef } : {}),
     ...(expiredAt !== undefined ? { expired_at: expiredAt } : {}),
+    ...(revokedByLeaderId !== undefined ? { revoked_by_leader_id: revokedByLeaderId } : {}),
+    ...(revocationReasonCode !== undefined ? { revocation_reason_code: revocationReasonCode } : {}),
   };
 }
 
