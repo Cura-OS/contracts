@@ -92,6 +92,18 @@ export const BREAK_GLASS_EMERGENCY_CATEGORIES = [
 ] as const;
 export type BreakGlassEmergencyCategory = (typeof BREAK_GLASS_EMERGENCY_CATEGORIES)[number];
 
+export const BREAK_GLASS_SCOPE_ACTIONS = [
+  'read',
+  'write',
+  'create',
+  'update',
+  'order',
+  'dispense',
+  'administer',
+  'export',
+] as const;
+export type BreakGlassScopeAction = (typeof BREAK_GLASS_SCOPE_ACTIONS)[number];
+
 export const BREAK_GLASS_JUSTIFICATION_CODES = [
   'verified_clinical_emergency',
   'verified_patient_safety_need',
@@ -118,6 +130,8 @@ export const BREAK_GLASS_REVIEW_REASON_CODES = [
 export type BreakGlassReviewReasonCode = (typeof BREAK_GLASS_REVIEW_REASON_CODES)[number];
 
 const REASON_CODE_SET: ReadonlySet<string> = new Set(BREAK_GLASS_REASON_CODES);
+const EMERGENCY_CATEGORY_SET: ReadonlySet<string> = new Set(BREAK_GLASS_EMERGENCY_CATEGORIES);
+const SCOPE_ACTION_SET: ReadonlySet<string> = new Set(BREAK_GLASS_SCOPE_ACTIONS);
 const PARTICIPANT_ROLE_SET: ReadonlySet<string> = new Set(BREAK_GLASS_PARTICIPANT_ROLES);
 const DEFAULT_LEADER_ROLE_SET: ReadonlySet<string> = new Set(DEFAULT_BREAK_GLASS_LEADER_ROLES);
 const APPROVAL_BASIS_SET: ReadonlySet<string> = new Set(BREAK_GLASS_APPROVAL_BASES);
@@ -170,7 +184,7 @@ export interface BreakGlassElevationRequestedEvent {
   readonly requester_id: string;
   readonly reason: BreakGlassReasonCode;
   readonly reason_ref: string;
-  readonly emergency_category: string;
+  readonly emergency_category: BreakGlassEmergencyCategory;
   readonly resource_scope: readonly BreakGlassScopeEntry[];
   readonly requested_duration_seconds: number;
   readonly requested_at: string;
@@ -402,8 +416,15 @@ export function normalizeBreakGlassScopeEntries(
     const actions: string[] = [];
     for (const action of entry.actions) {
       const normalized = parseSafeText(action, 'resource_scope.actions[]', 64);
-      if (!allowLegacy && normalized.includes('*')) {
-        throw new Error('wildcard scopes are not allowed');
+      if (!allowLegacy) {
+        if (normalized.includes('*')) {
+          throw new Error('wildcard scopes are not allowed');
+        }
+        if (!SCOPE_ACTION_SET.has(normalized)) {
+          throw new Error(
+            `resource_scope.actions[] "${normalized}" must be a fixed action code: ${BREAK_GLASS_SCOPE_ACTIONS.join(', ')}`,
+          );
+        }
       }
       actions.push(normalized);
     }
@@ -525,6 +546,7 @@ export function parseBreakGlassElevationRequestedEvent(
   raw: unknown,
   options: {
     readonly leaderRoles?: readonly string[];
+    readonly minLeaderWaitSeconds?: number;
     readonly now?: Date;
   } = {},
 ): BreakGlassElevationRequestedEvent {
@@ -546,6 +568,12 @@ export function parseBreakGlassElevationRequestedEvent(
       `reason must be a fixed break-glass reason code (no free text): ${BREAK_GLASS_REASON_CODES.join(', ')}`,
     );
   }
+  if (!EMERGENCY_CATEGORY_SET.has(base.emergency_category)) {
+    throw new Error(
+      `emergency_category must be a fixed code (no free text): ${BREAK_GLASS_EMERGENCY_CATEGORIES.join(', ')}`,
+    );
+  }
+  const correlationId = parseUuid(base.correlation_id, 'correlation_id');
   const reasonRef = assertBreakGlassOpaqueRef(obj.reason_ref, 'reason_ref');
 
   const requestedAt = parseIsoDatetime(obj.requested_at, 'requested_at');
@@ -601,12 +629,19 @@ export function parseBreakGlassElevationRequestedEvent(
   }
 
   const hasLeader = approvals.some((a) => a.is_leader && leaderRoleSet.has(a.role));
+  const minLeaderWait = options.minLeaderWaitSeconds ?? BREAK_GLASS_DEFAULT_LEADER_WAIT_SECONDS;
   if (approvalBasis === 'leader_quorum') {
     if (!hasLeader) {
       throw new Error('leader_quorum requires at least one approver with a leader role');
     }
   } else {
-    const leaderTimeoutAtMs = requestedAtMs + leaderWaitSeconds * 1_000;
+    if (leaderWaitSeconds < minLeaderWait) {
+      throw new Error(
+        `leader_wait_seconds (${leaderWaitSeconds}) is shorter than policy minimum (${minLeaderWait})`,
+      );
+    }
+    const effectiveWaitSeconds = Math.max(leaderWaitSeconds, minLeaderWait);
+    const leaderTimeoutAtMs = requestedAtMs + effectiveWaitSeconds * 1_000;
     if (startsMs < leaderTimeoutAtMs) {
       throw new Error(
         'leader_timeout_clinician_quorum cannot activate before leader_wait_seconds has elapsed since requested_at',
@@ -633,6 +668,8 @@ export function parseBreakGlassElevationRequestedEvent(
     ...base,
     reason: base.reason as BreakGlassReasonCode,
     reason_ref: reasonRef,
+    emergency_category: base.emergency_category as BreakGlassEmergencyCategory,
+    correlation_id: correlationId,
     requested_at: requestedAt,
     leader_wait_seconds: leaderWaitSeconds,
     approval_basis: approvalBasis,

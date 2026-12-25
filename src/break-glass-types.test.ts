@@ -16,6 +16,7 @@ const REQUEST = '22222222-2222-4222-8222-222222222222';
 const REQUESTER = '33333333-3333-4333-8333-333333333333';
 const APPROVER_1 = '44444444-4444-4444-8444-444444444444';
 const APPROVER_2 = '55555555-5555-4555-8555-555555555555';
+const CORRELATION = '66666666-6666-4666-8666-666666666666';
 
 function validLeaderQuorumEvent() {
   return {
@@ -49,7 +50,7 @@ function validLeaderQuorumEvent() {
     approval_expires_at: '2026-12-25T10:15:00.000Z',
     elevation_starts_at: '2026-12-25T10:02:00.000Z',
     elevation_expires_at: '2026-12-25T10:17:00.000Z',
-    correlation_id: 'corr-bg-1',
+    correlation_id: CORRELATION,
     lifecycle_state: 'elevation_requested',
   };
 }
@@ -92,7 +93,7 @@ describe('break-glass shared contract (ADR-0328 point 12)', () => {
     expect(timeoutParsed.approval_basis).toBe('leader_timeout_clinician_quorum');
   });
 
-  test('refuses free-text reason or free-text reason_ref', () => {
+  test('refuses free-text reason, reason_ref, emergency_category, correlation_id, or actions', () => {
     expect(() =>
       parseBreakGlassElevationRequestedEvent({
         ...validLeaderQuorumEvent(),
@@ -107,7 +108,42 @@ describe('break-glass shared contract (ADR-0328 point 12)', () => {
       }),
     ).toThrow(/opaque reference/);
 
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validLeaderQuorumEvent(),
+        emergency_category: 'Jane Doe, room 12, overdose',
+      }),
+    ).toThrow(/emergency_category must be a fixed code/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validLeaderQuorumEvent(),
+        correlation_id: 'Jane Doe room 12',
+      }),
+    ).toThrow(/correlation_id must be a UUID/);
+
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent({
+        ...validLeaderQuorumEvent(),
+        resource_scope: [{ resource: 'patient:pat-42', actions: ['Jane Doe room 12'] }],
+      }),
+    ).toThrow(/fixed action code/);
+
     expect(assertBreakGlassOpaqueRef('overlay:bg-123', 'reason_ref')).toBe('overlay:bg-123');
+  });
+
+  test('refuses leader_timeout_clinician_quorum with leader_wait_seconds shorter than policy minimum', () => {
+    expect(() =>
+      parseBreakGlassElevationRequestedEvent(
+        {
+          ...validLeaderTimeoutEvent(),
+          leader_wait_seconds: 1,
+          elevation_starts_at: '2026-12-25T10:00:02.000Z',
+          elevation_expires_at: '2026-12-25T10:15:02.000Z',
+        },
+        { minLeaderWaitSeconds: 300, now: new Date('2026-12-25T10:00:02.000Z') },
+      ),
+    ).toThrow(/shorter than policy minimum/);
   });
 
   test('enforces ADR-0328 point 12 leader-or-timeout proof independently', () => {
