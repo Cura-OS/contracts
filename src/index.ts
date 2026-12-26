@@ -24,3 +24,5 @@ export {
   type CsvExportConfig,
   type ExportRecord,
 } from './csv-export-adapter';
+
+export * from './credential-gate';
